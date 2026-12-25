@@ -18,7 +18,7 @@ import uvicorn
 COLAB_DENOISE_URL = os.environ.get("COLAB_DENOISE_URL", "").strip().rstrip("/")
 COLAB_TIMEOUT_S = float(os.environ.get("COLAB_TIMEOUT_S", "45.0"))
 
-# --- מצב כתובת Colab פעילה בזיכרון (ללא שינוי קוד או דיפלוי בין סשנים) ---
+# --- In-memory active Colab URL state (no code edits or redeploys across sessions) ---
 _COLAB_STATE_LOCK = threading.Lock()
 _ACTIVE_COLAB_URL = COLAB_DENOISE_URL
 
@@ -26,9 +26,9 @@ _ACTIVE_COLAB_URL = COLAB_DENOISE_URL
 def _normalize_and_validate_colab_url(url: str) -> str:
     cleaned = (url or "").strip().rstrip("/")
     if not cleaned:
-        raise ValueError("יש להזין כתובת Colab.")
+        raise ValueError("Please enter a Colab URL.")
     if not cleaned.startswith(("https://", "http://")):
-        raise ValueError("כתובת Colab חייבת להתחיל ב-https:// או http://.")
+        raise ValueError("Colab URL must start with https:// or http://.")
     return cleaned
 
 
@@ -55,7 +55,7 @@ def _probe_colab_health(url: str) -> str:
                 return f"Status: Connected to Colab GPU ({path})"
         except Exception as exc:
             last_exc = exc
-    raise RuntimeError(f"הבדיקה מול Colab נכשלה ({last_exc!r}).")
+    raise RuntimeError(f"Colab health check failed ({last_exc!r}).")
 
 
 def verify_and_connect_colab(colab_url: str) -> tuple[str, str]:
@@ -70,7 +70,7 @@ def verify_and_connect_colab(colab_url: str) -> tuple[str, str]:
         return (colab_url or "").strip(), f"Status: Disconnected ({exc})"
 
 
-# --- 2. נרמול וחיתוך ---
+# --- Normalization and slicing ---
 def normalize_slice(sl: np.ndarray, modality: str) -> np.ndarray:
     sl = sl.astype(np.float32)
     if modality == "CT":
@@ -83,9 +83,9 @@ def normalize_slice(sl: np.ndarray, modality: str) -> np.ndarray:
 def load_nifti_slice(file_obj, z_idx: int | None = None) -> np.ndarray:
     file_path = file_obj if isinstance(file_obj, str) else file_obj.name
     if not os.path.exists(file_path):
-        raise gr.Error("קובץ ה-NIfTI הזמני כבר לא קיים בשרת (ייתכן שהשרת אותחל). העלו אותו מחדש.")
+        raise gr.Error("Temporary NIfTI file no longer exists on the server (it may have restarted). Please re-upload.")
     vol = nib.load(file_path).get_fdata(dtype=np.float32)
-    # ב-CT יש ערכי HU שליליים מאוד (אוויר), ב-MRI אין
+    # CT volumes contain strong negative HU values (air), unlike MRI
     modality = "CT" if vol.min() < -500 else "MRI"
     if vol.ndim == 4:
         vol = vol[..., 0]
@@ -107,10 +107,10 @@ def load_user_input(nifti_file, img_input, z_idx: int) -> np.ndarray:
             arr = arr / 255.0
         return np.clip(arr, 0.0, 1.0)
 
-    raise gr.Error("העלו קובץ .nii / .nii.gz או תמונה רגילה (PNG/JPG).")
+    raise gr.Error("Please upload a .nii / .nii.gz file or a standard image (PNG/JPG).")
 
 
-# המספרים כמו בתא השרת שבמחברת
+# Numeric noise IDs matching the Colab server cell
 NOISE_NUMS = {"None": -1, "Salt & Pepper": 0, "Rician": 1, "Periodic": 2, "Gaussian": 3}
 
 
@@ -130,7 +130,7 @@ def _b64_png_to_arr01(b64_str: str) -> np.ndarray:
 def denoise_on_colab(image, noise_num, noise_level, colab_url):
     url = (colab_url or "").strip().rstrip("/") or get_active_colab_url()
     if not url:
-        raise gr.Error("אין חיבור ל-Colab: יש להזין כתובת וללחוץ על בדוק וחבר.")
+        raise gr.Error("No Colab connection: enter a URL and click Verify & Connect.")
     try:
         resp = requests.post(
             f"{url}/process",
@@ -143,9 +143,9 @@ def denoise_on_colab(image, noise_num, noise_level, colab_url):
         images = [_b64_png_to_arr01(payload[f"{k}_png_b64"]) for k in ("noisy", "denoised", "residual")]
     except Exception as exc:
         print(f"[WARN] Colab call failed ({exc!r})", flush=True)
-        raise gr.Error(f"החיבור ל-Colab נכשל, ולכן לא בוצע ניקוי. ({exc})") from exc
+        raise gr.Error(f"Colab request failed, so denoising was skipped. ({exc})") from exc
     set_active_colab_url(url)
-    return images, payload.get("detected_noise", "לא דווח"), payload.get("chosen_model", "לא דווח")
+    return images, payload.get("detected_noise", "Not reported"), payload.get("chosen_model", "Not reported")
 
 
 def pipeline(nifti_file, img_input, z_idx, noise_type, noise_level, colab_url):
@@ -154,18 +154,18 @@ def pipeline(nifti_file, img_input, z_idx, noise_type, noise_level, colab_url):
         base_img, NOISE_NUMS[noise_type], noise_level, colab_url
     )
 
-    # כשמוסיפים רעש כאן, התמונה שהועלתה היא תמונת הייחוס הנקייה
+    # When synthetic noise is injected here, the uploaded image serves as the clean reference
     if noise_type != "None":
         def metrics(img):
             psnr = peak_signal_noise_ratio(base_img, img, data_range=1.0)
             ssim = structural_similarity(base_img, img, data_range=1.0)
             return f"PSNR: {psnr:.2f} dB, SSIM: {ssim:.4f}"
 
-        scores = f"לפני הניקוי: {metrics(noisy)}\nאחרי הניקוי: {metrics(denoised)}"
+        scores = f"Before denoising: {metrics(noisy)}\nAfter denoising: {metrics(denoised)}"
     else:
-        scores = "PSNR ו-SSIM: אין תמונה נקייה להשוואה"
+        scores = "PSNR and SSIM: no clean reference image available"
 
-    summary = f"רעש שזוהה: {detected_noise} | פילטר/מודל: {chosen}\n{scores}"
+    summary = f"Detected noise: {detected_noise} | Filter/model: {chosen}\n{scores}"
     return noisy, denoised, residual, summary
 
 
@@ -173,11 +173,28 @@ BASE_DIR = Path(__file__).resolve().parent
 INDEX_PATH = BASE_DIR / "templates" / "index.html"
 ASSETS_DIR = BASE_DIR / "assets"
 
+GOOGLE_FONTS_HEAD = """
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Rubik:ital,wght@0,400;0,500;0,600;0,700;1,400&display=swap" rel="stylesheet">
+"""
+
+CUSTOM_CSS = """
+:root, .gradio-container {
+    --font: "Inter", "Rubik", system-ui, -apple-system, sans-serif !important;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace !important;
+}
+body, .gradio-container, .gradio-container * {
+    font-family: "Inter", "Rubik", system-ui, -apple-system, sans-serif;
+}
+"""
+
 lab_theme = gr.themes.Soft(
     primary_hue=gr.themes.colors.slate,
     secondary_hue=gr.themes.colors.blue,
     neutral_hue=gr.themes.colors.slate,
-    font=["Times New Roman", "Times", "serif"],
+    font=["Inter", "Rubik", "system-ui", "sans-serif"],
+    font_mono=["JetBrains Mono", "ui-monospace", "SFMono-Regular", "Menlo", "monospace"],
 ).set(
     body_background_fill="#dce8f2",
     body_background_fill_dark="#dce8f2",
@@ -198,70 +215,70 @@ lab_theme = gr.themes.Soft(
     button_secondary_background_fill="#e6eff6",
     button_secondary_border_color="#b8cde0",
     button_secondary_text_color="#1b3d54",
-    # כותרות השדות: טקסט כהה בלי תיבה כהה סביבו
+    # Field headers: dark text without a dark box around it
     block_title_background_fill="transparent",
     block_title_border_width="0px",
     block_title_padding="0",
     block_label_background_fill="#e6eff6",
-    # כפתורי הבחירה (MRI / CT)
+    # Radio/checkbox option buttons (e.g., MRI / CT)
     checkbox_label_background_fill="#e6eff6",
     checkbox_label_background_fill_hover="#dce8f2",
     checkbox_label_background_fill_selected="#1f4f73",
     checkbox_label_text_color="#1b3d54",
     checkbox_label_text_color_selected="#ffffff",
 )
-# אותו מראה בהיר גם כשהדפדפן במצב כהה
+# Keep the light palette even when the browser prefers dark mode
 for _name in list(vars(lab_theme)):
     if _name.endswith("_dark") and getattr(lab_theme, _name[:-5], None) is not None:
         setattr(lab_theme, _name, getattr(lab_theme, _name[:-5]))
 
-with gr.Blocks(title="Denoising Sandbox (Render)") as demo:
-    gr.Markdown("## סנדבוקס ניקוי רעשים (Colab GPU + KNN)", rtl=True)
+with gr.Blocks(title="Denoising Sandbox (Render)", head=GOOGLE_FONTS_HEAD, css=CUSTOM_CSS) as demo:
+    gr.Markdown("## Denoising Sandbox (Colab GPU + KNN)")
     with gr.Row(equal_height=True):
         colab_url_in = gr.Textbox(
             value=get_active_colab_url(),
             placeholder="https://xxxx.trycloudflare.com",
-            label="כתובת Colab",
-            info="חובה לצורך ניקוי",
+            label="Colab URL",
+            info="Required for denoising",
             scale=4,
         )
-        connect_btn = gr.Button("בדוק וחבר Colab", variant="secondary", scale=1)
+        connect_btn = gr.Button("Verify & Connect Colab", variant="secondary", scale=1)
     colab_status_out = gr.Textbox(
         value=("Status: Connected to Colab GPU" if get_active_colab_url() else "Status: Disconnected"),
-        label="סטטוס חיבור",
+        label="Connection Status",
         interactive=False,
         lines=1,
         max_lines=4,
     )
-    file_kind = gr.Radio(["PNG / JPG", "NIfTI"], value="PNG / JPG", label="סוג הקובץ להעלאה")
+    file_kind = gr.Radio(["PNG / JPG", "NIfTI"], value="PNG / JPG", label="Upload File Type")
     with gr.Row():
-        nifti_in = gr.File(label="קובץ NIfTI (.nii / .nii.gz)", file_types=[".nii", ".gz"], visible=False)
-        img_in = gr.Image(label="תמונה (PNG / JPG)", type="numpy", image_mode="L")
+        nifti_in = gr.File(label="NIfTI File (.nii / .nii.gz)", file_types=[".nii", ".gz"], visible=False)
+        img_in = gr.Image(label="Image (PNG / JPG)", type="numpy", image_mode="L")
     with gr.Row(equal_height=True):
-        z_idx = gr.Number(value=-1, precision=0, label="פרוסה Z", visible=False, info="ברירת המחדל: הפרוסה האמצעית")
+        z_idx = gr.Number(value=-1, precision=0, label="Z Slice", visible=False, info="Default: middle slice")
     with gr.Row(equal_height=True):
         noise_type = gr.Dropdown(
             ["None", "Gaussian", "Rician", "Salt & Pepper", "Periodic"],
             value="None",
-            label="סוג רעש להזרקה",
-            info="None לתמונה שכבר רועשת",
+            label="Noise Type to Inject",
+            info="Use None for already-noisy images",
         )
         noise_level = gr.Slider(
             0.01,
             0.4,
             value=0.1,
             step=0.01,
-            label="עוצמת רעש",
-            info="אימון: 0.05-0.2, ובמחזורי 0.1-0.4",
+            label="Noise Level",
+            info="Training: 0.05-0.2; periodic: 0.1-0.4",
         )
-    btn = gr.Button("הרץ ניקוי", variant="primary")
-    summary_out = gr.Textbox(label="סיכום ומדדים", lines=3, rtl=True)
+    btn = gr.Button("Run Denoising", variant="primary")
+    summary_out = gr.Textbox(label="Summary & Metrics", lines=3)
     with gr.Row():
-        noisy_out = gr.Image(label="קלט / רועשת", image_mode="L")
-        denoised_out = gr.Image(label="מנוקה", image_mode="L")
-        resid_out = gr.Image(label="שאריות (x4)", image_mode="L")
+        noisy_out = gr.Image(label="Input / Noisy", image_mode="L")
+        denoised_out = gr.Image(label="Denoised", image_mode="L")
+        resid_out = gr.Image(label="Residual (x4)", image_mode="L")
 
-    # מציגים רק את השדות של הסוג שנבחר, ומנקים את הקובץ של הסוג השני
+    # Show only fields for the selected file type and clear the other input
     def switch_kind(kind):
         is_nifti = kind == "NIfTI"
         return (
